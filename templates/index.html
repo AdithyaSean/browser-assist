@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Sri Lanka Gov Services — Browser Use Demo</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; padding: 0; background: #0b0b0b; color: #eaeaea; }
+    header { padding: 16px; border-bottom: 1px solid #333; display: flex; align-items: center; gap: 12px; }
+    header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+    main { padding: 16px; max-width: 900px; margin: 0 auto; }
+    form { display: grid; gap: 12px; margin-bottom: 16px; }
+    textarea { width: 100%; min-height: 140px; padding: 10px; font: inherit; color: inherit; background: #101010; border: 1px solid #333; border-radius: 8px; }
+    button { appearance: none; border: 1px solid #444; border-radius: 8px; padding: 10px 14px; background: #1a1a1a; color: #eaeaea; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    #status { font-size: 13px; opacity: 0.85; }
+    #log { background: #0e0e0e; border: 1px solid #2a2a2a; border-radius: 8px; padding: 10px; height: 360px; overflow: auto; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .hint { font-size: 12px; opacity: 0.8; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Sri Lanka Government Services — Browser Agent (Demo)</h1>
+  </header>
+  <main>
+    <p class="hint">Describe the task and include all needed details (service name/site, IDs, dates, etc.). The browser will open to show progress.</p>
+    <form id="task-form">
+      <textarea id="task" name="task" placeholder="Example: Renew my vehicle revenue license for WP-XXXX at motortraffic.wp.gov.lk. NIC: ##########V, email: me@example.com, address: ..., preferred office: ...&#10;&#10;Keep it simple for now; this is just a demo."></textarea>
+      <div class="row">
+        <button id="run-btn" type="submit">Run Task</button>
+        <span id="status"></span>
+      </div>
+    </form>
+
+    <div id="log" aria-live="polite"></div>
+  </main>
+
+  <script>
+    const form = document.getElementById('task-form');
+    const taskEl = document.getElementById('task');
+    const runBtn = document.getElementById('run-btn');
+    const statusEl = document.getElementById('status');
+    const logEl = document.getElementById('log');
+    let evtSource = null;
+
+    function log(msg) {
+      const time = new Date().toLocaleTimeString();
+      logEl.textContent += `[${time}] ${msg}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function setRunning(running) {
+      runBtn.disabled = running;
+      statusEl.textContent = running ? 'Running…' : '';
+    }
+
+    function closeStream() {
+      if (evtSource) {
+        evtSource.close();
+        evtSource = null;
+      }
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      closeStream();
+      logEl.textContent = '';
+      setRunning(true);
+
+      try {
+        const fd = new FormData();
+        fd.append('task', taskEl.value || '');
+
+        const res = await fetch('/start', { method: 'POST', body: fd });
+        if (!res.ok) {
+          log(`Failed to start: HTTP ${res.status}`);
+          setRunning(false);
+          return;
+        }
+        const data = await res.json();
+        const runId = data.run_id;
+        log(`Run started: ${runId}`);
+
+        evtSource = new EventSource(`/events/${runId}`);
+        evtSource.addEventListener('message', (ev) => {
+          log(ev.data);
+        });
+        evtSource.addEventListener('end', (ev) => {
+          log('Stream ended.');
+          setRunning(false);
+          closeStream();
+        });
+        evtSource.onerror = (err) => {
+          log('SSE connection error.');
+          setRunning(false);
+          closeStream();
+        };
+      } catch (err) {
+        console.error(err);
+        log('Error starting task. See console.');
+        setRunning(false);
+      }
+    });
+  </script>
+</body>
+</html>
