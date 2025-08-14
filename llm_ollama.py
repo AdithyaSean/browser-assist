@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Optional
 
 import httpx
@@ -42,6 +43,21 @@ class OllamaChat(BaseChatModel):
     def name(self) -> str:
         return f"ollama:{self.model}"
 
+    async def _ensure_model(self, client: httpx.AsyncClient, base: str) -> None:
+        try:
+            tags = await client.get(f"{base}/api/tags")
+            if tags.status_code == 200:
+                data = tags.json()
+                names = [m.get("name") for m in data.get("models", []) if isinstance(m, dict)]
+                if self.model in names:
+                    return
+            # Attempt to pull the model if missing
+            pull = await client.post(f"{base}/api/pull", json={"name": self.model, "stream": False})
+            pull.raise_for_status()
+        except Exception:
+            # Ignore; downstream chat/generate will surface actionable errors
+            pass
+
     async def ainvoke(
         self,
         messages: list[BaseMessage],
@@ -71,10 +87,14 @@ class OllamaChat(BaseChatModel):
                         text = ""
             payload_msgs.append({"role": role, "content": text})
 
+        if output_format is not None:
+            payload_msgs = [{"role": "system", "content": "Respond ONLY with valid JSON per the required schema. No markdown, no extra text."}] + payload_msgs
+
         base = self._host.rstrip("/")
         out = None
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
+            await self._ensure_model(client, base)
             # Try chat endpoint first
             chat_url = f"{base}/api/chat"
             chat_payload = {
@@ -83,6 +103,8 @@ class OllamaChat(BaseChatModel):
                 "stream": False,
                 "options": {"temperature": self.temperature, **self._options},
             }
+            if output_format is not None:
+                chat_payload["format"] = "json"
             try:
                 resp = await client.post(chat_url, json=chat_payload)
                 if resp.status_code == 404:
@@ -119,6 +141,8 @@ class OllamaChat(BaseChatModel):
                         "stream": False,
                         "options": {"temperature": self.temperature, **self._options},
                     }
+                    if output_format is not None:
+                        gen_payload["format"] = "json"
                     r2 = await client.post(gen_url, json=gen_payload)
                     r2.raise_for_status()
                     out = r2.json()
@@ -136,13 +160,32 @@ class OllamaChat(BaseChatModel):
                 assistant_text = out.get("content") or ""
 
         if output_format is not None:
-            # Best-effort: if the model returned JSON, instantiate the target model
-            try:
-                obj = json.loads(assistant_text)
-                completion = output_format(**obj)  # pydantic model constructor
-                return ChatInvokeCompletion(completion=completion)
-            except Exception:
-                # Fallback to string completion
-                return ChatInvokeCompletion(completion=assistant_text)
+            # Best-effort: parse JSON (strip code fences, then try full parse, then a first-object/array search)
+            raw = (assistant_text or "").strip()
+            if raw.startswith("```"):
+                # strip leading/trailing code fences like ```json ... ```
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
 
-        return ChatInvokeCompletion(completion=assistant_text)
+            parsed_obj = None
+            try:
+                parsed_obj = json.loads(raw)
+            except Exception:
+                m = re.search(r"(\{.*\}|\[.*\])", raw, flags=re.DOTALL)
+                if m:
+                    try:
+                        parsed_obj = json.loads(m.group(1))
+                    except Exception:
+                        parsed_obj = None
+
+            if parsed_obj is not None:
+                try:
+                    completion = output_format(**parsed_obj)  # pydantic model constructor
+                    return ChatInvokeCompletion(completion=completion, usage=None)
+                except Exception:
+                    # If pydantic construction fails, fall back to string
+                    pass
+
+            # Fallback to string completion
+            return ChatInvokeCompletion(completion=assistant_text, usage=None)
+
+        return ChatInvokeCompletion(completion=assistant_text, usage=None)

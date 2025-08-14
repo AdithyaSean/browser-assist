@@ -1,6 +1,7 @@
 import asyncio
 import traceback
 import uuid
+import os
 from typing import Optional
 
 from fastapi import FastAPI, Form, Request
@@ -61,6 +62,21 @@ async def execute_task(run_id: str, task: str):
 
     send("Initializing...")
 
+    # Step and done callbacks to stream live progress
+    async def _on_step(summary, agent_output, step_idx):
+        try:
+            txt = getattr(agent_output, "text", None) or getattr(agent_output, "final_result", None) or str(agent_output)
+            url = getattr(summary, "url", None) or getattr(summary, "current_url", None)
+            send(f"Step {step_idx}: {txt}" + (f" (url={url})" if url else ""))
+        except Exception as e:
+            send(f"Step {step_idx}: [callback error: {e}]")
+
+    async def _on_done(history):
+        try:
+            send("Agent signaled done.")
+        except Exception as e:
+            send(f"Done callback error: {e}")
+
     # Try robust imports for browser-use
     Agent = None
     Browser = None
@@ -101,19 +117,19 @@ async def execute_task(run_id: str, task: str):
             try:
                 browser = Browser(config=BrowserConfig(headless=False))  # type: ignore
                 send("Browser configured (headful).")
-                llm = OllamaChat()
+                llm = OllamaChat(model=os.getenv("OLLAMA_MODEL", "gpt-oss:20b"), options={"num_predict": 256})
                 send(f"LLM ready: {llm.name}")
-                agent = Agent(task=task, llm=llm, browser=browser, use_vision=False)  # type: ignore
+                agent = Agent(task=task, llm=llm, browser=browser, use_vision=False, use_thinking=False, llm_timeout=120, step_timeout=240, include_tool_call_examples=True, validate_output=True, register_new_step_callback=_on_step, register_done_callback=_on_done)  # type: ignore
             except Exception as e:
                 send(f"Headful Browser setup failed: {e}")
                 send("Falling back to Agent default browser settings.")
-                llm = OllamaChat()
+                llm = OllamaChat(model=os.getenv("OLLAMA_MODEL", "gpt-oss:20b"), options={"num_predict": 256})
                 send(f"LLM ready: {llm.name}")
-                agent = Agent(task=task, llm=llm, use_vision=False)  # type: ignore
+                agent = Agent(task=task, llm=llm, use_vision=False, use_thinking=False, llm_timeout=120, step_timeout=240, include_tool_call_examples=True, validate_output=True, register_new_step_callback=_on_step, register_done_callback=_on_done)  # type: ignore
         else:
-            llm = OllamaChat()
+            llm = OllamaChat(model=os.getenv("OLLAMA_MODEL", "gpt-oss:20b"), options={"num_predict": 256})
             send(f"LLM ready: {llm.name}")
-            agent = Agent(task=task, llm=llm, use_vision=False)  # type: ignore
+            agent = Agent(task=task, llm=llm, use_vision=False, use_thinking=False, llm_timeout=120, step_timeout=240, include_tool_call_examples=True, validate_output=True, register_new_step_callback=_on_step, register_done_callback=_on_done)  # type: ignore
     except Exception as e:
         send(f"Agent initialization error: {e}")
         await finalize(q)
@@ -127,7 +143,10 @@ async def execute_task(run_id: str, task: str):
         send("Starting task in the browser...")
         result = await agent.run()  # type: ignore
         try:
-            summary = getattr(result, "final_result", None) or str(result)
+            fr = getattr(result, "final_result", None)
+            summary = fr() if callable(fr) else fr
+            if not summary:
+                summary = getattr(result, "text", None) or str(result)
         except Exception:
             summary = str(result)
         send("Task finished.")
